@@ -136,10 +136,18 @@
 - 보류 기능(사용자 결정): 설정 화면에서 등록 언어 바꾸기, 다른 사용자 계정 안내.
 - 영어 하이픈 단어(to-do 등)가 처음에 일본어로 나오는 것은 한 번 고르면 학습되므로 따로 고치지 않음.
 
+## F. 변환 후보 알고리즘 (2026-11-30, 제안)
+
+조사와 계획: `docs/candidate-algorithm-research.md`. 제안 순서:
+1. 섞인 후보 거름망: 자모·로마자가 섞인, 칠 일이 없는 후보 빼기 (모든 구간이 그럴듯할 때만, 깨진 한글은 기본 제외).
+2. 일본어 문절 경계: 부분 변환 중 Shift+←/→를 Mozc에 보내 경계 조정(Mozc가 경계를 학습), 직전 일본어를 `preceding_text`로.
+3. 언어 판정: 평가 기준(MRR, 같은 실수 반복) → 단어 안 학습·틀린 쪽 감점 → 선택 단계·앱별 경향·최근성.
+
 ## 참고 문서
 - 앱별 확인표: `docs/compat-matrix.md`
 - 배포 계획: `docs/codex-release-plan.md`, 절차: `docs/release.md`
 - 코드 서명 정책: `docs/code-signing-policy.md`
 - 설계: `docs/v1-tsf-frontend.md`
+- 변환 후보 알고리즘 조사: `docs/candidate-algorithm-research.md`
 - 실사용 문제·Meltype·GPL 검토: `docs/meltype-review.md`
 - 측정 결과·개발 경위: `docs/development-log.md`
