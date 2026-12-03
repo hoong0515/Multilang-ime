@@ -507,6 +507,8 @@ struct Part {
     after_noun: bool,
     choices: Vec<Choice>,
     sel: usize,
+    /// 일본어 구간에서 나온 문절이면 그 구간 번호 (`Parts::runs`). Shift+←/→로 같은 구간 안에서 경계를 옮긴다.
+    run: Option<usize>,
 }
 
 /// 부분 변환 상태: 부분들과 지금 고치는 부분.
@@ -514,6 +516,22 @@ struct Part {
 struct Parts {
     parts: Vec<Part>,
     focus: usize,
+    /// 일본어 구간들의 키 (경계를 학습할 때 쓴다).
+    runs: Vec<String>,
+    /// Shift+←/→로 경계를 옮겼는가 (확정할 때 그 나눔을 기억한다).
+    resized: bool,
+}
+
+/// 로마자 키에서 가나 단위로 자를 수 있는 위치 (바이트, 0과 끝 포함). 앞뒤가 모두 가나로 남김없이 바뀌는 곳만.
+fn kana_cuts(keys: &str) -> Vec<usize> {
+    let mut cuts = vec![0];
+    for i in 1..keys.len() {
+        if keys.is_char_boundary(i) && parse(&keys[..i]).leftover == 0 && parse(&keys[i..]).leftover == 0 {
+            cuts.push(i);
+        }
+    }
+    cuts.push(keys.len());
+    cuts
 }
 
 /// 후보의 표시 언어 (밑줄·언어 속성용).
@@ -910,6 +928,7 @@ impl<'m> Session<'m> {
             }
         }
         crate::hanja::clear_learning();
+        crate::boundary::clear();
         self.mozc.clear_learning();
         crate::log("learning cleared");
         Response::default()
@@ -1028,6 +1047,10 @@ impl<'m> Session<'m> {
     }
 
     pub fn key(&mut self, k: &Key) -> Response {
+        // 부분 변환 중 Shift+←/→: 일본어 문절의 경계를 옮긴다 (일본어 문절이 아니면 그냥 포커스 이동)
+        if self.parts.is_some() && k.shift && !k.ctrl && !k.alt && (k.vk == VK_LEFT || k.vk == VK_RIGHT) && self.resize_part(k.vk == VK_RIGHT) {
+            return self.respond();
+        }
         if let Some(ps) = &mut self.parts {
             if !k.ctrl && !k.alt {
                 let last = ps.parts.len() - 1;
@@ -1538,43 +1561,132 @@ impl<'m> Session<'m> {
         if c.cand.form.is_empty() {
             return None;
         }
-        // (키, 지금 보이는 텍스트, 영단어 뒤 일본어인가)
-        let mut specs: Vec<(String, String, bool)> = Vec::new();
+        // (키, 지금 보이는 텍스트(None이면 일본어 첫 변환), 영단어 뒤 일본어인가, 일본어 구간 번호)
+        let mut specs: Vec<(String, Option<String>, bool, Option<usize>)> = Vec::new();
+        let mut runs: Vec<String> = Vec::new();
         for (i, (s, shown)) in c.cand.segments.iter().zip(c.texts.iter()).enumerate() {
             let after = i > 0 && c.cand.segments[i - 1].lang == Some(Lang::En) && s.lang == Some(Lang::Ja);
             if s.lang == Some(Lang::Ja) {
                 let p = parse(&s.keys);
                 if p.leftover == 0 {
-                    if let Some(conv) = self.mozc.conversion_ctx(&p.kana, &s.keys, after) {
-                        if let Some(ranges) = split_by_readings(&s.keys, &conv.readings) {
-                            for (k, (a, b)) in ranges.iter().enumerate() {
-                                specs.push((s.keys[*a..*b].to_string(), conv.segments[k].clone(), after && k == 0));
+                    let run = runs.len();
+                    runs.push(s.keys.clone());
+                    // 전에 Shift+←/→로 고쳐 확정한 나눔이 있으면 그것을 쓴다
+                    if let Some(lens) = crate::boundary::get(&s.keys) {
+                        let mut a = 0;
+                        let mut ok = true;
+                        let mut pieces = Vec::new();
+                        for (k, n) in lens.iter().enumerate() {
+                            let piece = s.keys.get(a..a + n).map(str::to_string);
+                            match piece {
+                                Some(pc) if parse(&pc).leftover == 0 => pieces.push((pc, after && k == 0)),
+                                _ => ok = false,
+                            }
+                            a += n;
+                        }
+                        if ok {
+                            for (pc, af) in pieces {
+                                specs.push((pc, None, af, Some(run)));
                             }
                             continue;
                         }
                     }
+                    if let Some(conv) = self.mozc.conversion_ctx(&p.kana, &s.keys, after) {
+                        if let Some(ranges) = split_by_readings(&s.keys, &conv.readings) {
+                            for (k, (a, b)) in ranges.iter().enumerate() {
+                                specs.push((s.keys[*a..*b].to_string(), Some(conv.segments[k].clone()), after && k == 0, Some(run)));
+                            }
+                            continue;
+                        }
+                    }
+                    specs.push((s.keys.clone(), Some(shown.clone()), after, Some(run)));
+                    continue;
                 }
             }
-            specs.push((s.keys.clone(), shown.clone(), after));
+            specs.push((s.keys.clone(), Some(shown.clone()), after, None));
         }
         if specs.len() < 2 {
             return None;
         }
         let mut parts = Vec::new();
-        for (keys, default, after) in specs {
-            let mut choices = self.candidate_list_for(&keys, after);
-            // 지금 보이던 결과를 첫 후보로
-            if let Some(i) = choices.iter().position(|c| c.text() == default) {
-                let ch = choices.remove(i);
-                choices.insert(0, ch);
-            } else if let Some(first) = choices.first().cloned() {
-                choices.insert(0, Choice { texts: vec![default], mozc_pick: None, ..first });
-            } else {
+        for (keys, default, after, run) in specs {
+            let choices = match default {
+                None => self.ja_part_choices(&keys, after),
+                Some(default) => {
+                    let mut choices = self.candidate_list_for(&keys, after);
+                    // 지금 보이던 결과를 첫 후보로
+                    if let Some(i) = choices.iter().position(|c| c.text() == default) {
+                        let ch = choices.remove(i);
+                        choices.insert(0, ch);
+                    } else if let Some(first) = choices.first().cloned() {
+                        choices.insert(0, Choice { texts: vec![default], mozc_pick: None, ..first });
+                    }
+                    choices
+                }
+            };
+            if choices.is_empty() {
                 return None;
             }
-            parts.push(Part { keys, after_noun: after, choices, sel: 0 });
+            parts.push(Part { keys, after_noun: after, choices, sel: 0, run });
         }
-        Some(Parts { parts, focus: 0 })
+        Some(Parts { parts, focus: 0, runs, resized: false })
+    }
+
+    /// 일본어 문절 하나의 후보: 일본어 묶음을 앞에, 그중 Mozc의 첫 변환을 맨 앞에 (없으면 히라가나).
+    fn ja_part_choices(&mut self, keys: &str, after: bool) -> Vec<Choice> {
+        let list = self.candidate_list_for(keys, after);
+        let (mut ja, rest): (Vec<Choice>, Vec<Choice>) = list.into_iter().partition(|c| c.group == "ja");
+        if let Some(i) = ja.iter().position(|c| c.mozc_pick.is_some() && c.label == "ja") {
+            let ch = ja.remove(i);
+            ja.insert(0, ch);
+        }
+        ja.extend(rest);
+        ja
+    }
+
+    /// Shift+←/→: 지금 문절의 오른쪽 경계를 가나 한 단위 줄이거나(왼쪽) 늘린다(오른쪽).
+    /// 같은 일본어 구간 안에서만. 줄여서 남는 것은 다음 문절 앞에 붙이고(없으면 새 문절), 늘려서 다음 문절이 비면 없앤다.
+    fn resize_part(&mut self, grow: bool) -> bool {
+        let Some(ps) = &self.parts else { return false };
+        let f = ps.focus;
+        let Some(run) = ps.parts[f].run else { return false };
+        let next_same = ps.parts.get(f + 1).is_some_and(|p| p.run == Some(run));
+        let cur = ps.parts[f].keys.clone();
+        let nxt = if next_same { ps.parts[f + 1].keys.clone() } else { String::new() };
+        let joined = format!("{cur}{nxt}");
+        let cuts = kana_cuts(&joined);
+        let at = cur.len();
+        let new_at = if grow {
+            if !next_same {
+                return false;
+            }
+            match cuts.iter().find(|&&c| c > at) {
+                Some(&c) => c,
+                None => return false,
+            }
+        } else {
+            match cuts.iter().rev().find(|&&c| c < at && c > 0) {
+                Some(&c) => c,
+                None => return false,
+            }
+        };
+        let (a, b) = (joined[..new_at].to_string(), joined[new_at..].to_string());
+        let after = ps.parts[f].after_noun;
+        let ca = self.ja_part_choices(&a, after);
+        let cb = if b.is_empty() { Vec::new() } else { self.ja_part_choices(&b, false) };
+        let Some(ps) = &mut self.parts else { return false };
+        ps.parts[f] = Part { keys: a, after_noun: after, choices: ca, sel: 0, run: Some(run) };
+        let pb = Part { keys: b.clone(), after_noun: false, choices: cb, sel: 0, run: Some(run) };
+        match (next_same, b.is_empty()) {
+            (true, true) => {
+                ps.parts.remove(f + 1);
+            }
+            (true, false) => ps.parts[f + 1] = pb,
+            (false, false) => ps.parts.insert(f + 1, pb),
+            (false, true) => {}
+        }
+        ps.resized = true;
+        true
     }
 
     /// 지금 표시할 후보: 후보창 선택 > 숫자로 고른 후보 > 자동 판정. (focused, ambiguous)
@@ -1710,6 +1822,13 @@ impl<'m> Session<'m> {
             }
             if self.learn {
                 self.learn_parts(&ps);
+                // Shift+←/→로 고친 일본어 문절 나눔을 기억한다 (다음 부분 변환부터 그 나눔으로)
+                if ps.resized {
+                    for (id, run_keys) in ps.runs.iter().enumerate() {
+                        let lens: Vec<usize> = ps.parts.iter().filter(|p| p.run == Some(id)).map(|p| p.keys.len()).collect();
+                        crate::boundary::set(run_keys, &lens);
+                    }
+                }
             }
             if let Some(l) = last {
                 self.run = if Some(l) == self.prev { self.run + 1 } else { 1 };
@@ -1932,6 +2051,46 @@ mod tests {
         let ja = Choice { group: "ja".into(), label: "ja".into(), ..full.clone() };
         let list = regroup(vec![ja.clone(), full.clone(), half.clone(), ja]);
         assert_eq!(list.iter().map(|c| c.group.as_str()).collect::<Vec<_>>(), vec!["ja", "ja", "en", SYM_GROUP]);
+    }
+
+    #[test]
+    fn kana_cut_points() {
+        assert_eq!(kana_cuts("watashiha"), vec![0, 2, 4, 7, 9]);
+        assert_eq!(kana_cuts("kitte"), vec![0, 2, 5]); // っ는 앞 문절에 붙지 않는다 (kit|te 불가)
+    }
+
+    #[test]
+    fn shift_arrows_move_japanese_segment_boundary() {
+        let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(m) = models() else { return };
+        crate::boundary::reset_for_test();
+        let mut s = session(&m);
+        type_keys(&mut s, "Youtubenidougawoageta");
+        s.shift_tap();
+        let keys_of = |s: &Session| s.parts.as_ref().map(|p| p.parts.iter().map(|x| x.keys.clone()).collect::<Vec<_>>()).unwrap_or_default();
+        let before = keys_of(&s);
+        assert!(before.len() >= 2, "{before:?}");
+        let ja = before.iter().position(|k| k.starts_with("ni")).expect("japanese part");
+        s.parts.as_mut().unwrap().focus = ja;
+        let shift = |vk| Key { vk, shift: true, caps: false, ctrl: false, alt: false };
+        // 줄이기: 마지막 가나 단위가 다음 문절로
+        let whole = before[ja].clone();
+        s.key(&shift(VK_LEFT));
+        let after = keys_of(&s);
+        assert_eq!(after[ja], whole[..whole.len() - 2], "{after:?}");
+        assert_eq!(after[ja + 1], "ta");
+        assert!(s.parts.as_ref().unwrap().parts[ja + 1].choices[0].group == "ja");
+        // 늘리기: 다시 붙는다 (다음 문절이 비면 없어진다)
+        s.key(&shift(VK_RIGHT));
+        assert_eq!(keys_of(&s), before);
+        // 줄여서 확정하면 나눔을 기억해, 다음 부분 변환이 그 나눔으로 시작한다
+        s.key(&shift(VK_LEFT));
+        s.key(&key(VK_RETURN, false));
+        type_keys(&mut s, "Youtubenidougawoageta");
+        s.shift_tap();
+        let again = keys_of(&s);
+        assert_eq!(again[ja + 1], "ta", "{again:?}");
+        crate::boundary::reset_for_test();
     }
 
     #[test]
