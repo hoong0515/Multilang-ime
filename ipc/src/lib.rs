@@ -62,9 +62,18 @@ pub fn key_char(k: &Key) -> Option<char> {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
     /// 키를 먹을지만 묻는다 (상태 변화 없음). OnTestKeyDown.
-    Test { key: Key },
+    /// outside: 포커스가 글자를 넣는 곳이 아니라고 TIP가 판단했다 (탐색기 파일 목록 등, 조합 중이 아닐 때만).
+    Test {
+        key: Key,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        outside: bool,
+    },
     /// 키를 처리한다. OnKeyDown.
-    Key { key: Key },
+    Key {
+        key: Key,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        outside: bool,
+    },
     /// 현재 조합을 확정한다 (조합 중 다른 키가 왔을 때 등).
     Flush,
     /// 조합을 버린다 (앱이 조합을 강제로 끝냈을 때, 포커스 이동).

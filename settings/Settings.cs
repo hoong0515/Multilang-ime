@@ -52,6 +52,7 @@ class SettingsForm : Form
     readonly RadioButton spaceCommit = new RadioButton { Text = "확정 + 전각 공백 (기본)", AutoSize = true };
     readonly RadioButton spaceContinue = new RadioButton { Text = "확정하지 않고 이어서 변환", AutoSize = true };
     readonly CheckBox focusNotice = new CheckBox { Text = "언어를 고정해 쓸 때, 입력칸에 들어가면 고정 상태를 잠깐 보이기", AutoSize = true };
+    readonly CheckBox passOutside = new CheckBox { Text = "입력칸이 아닌 곳(탐색기 파일 목록, 단축키를 받는 창)에서는 키를 그대로 넘기기", AutoSize = true };
     readonly ListBox apps = new ListBox { Height = 110, IntegralHeight = false };
     readonly TextBox appName = new TextBox();
     readonly ListView dict = new ListView { View = View.Details, FullRowSelect = true, GridLines = true, HideSelection = false, Size = new Size(420, 330) };
@@ -90,6 +91,7 @@ class SettingsForm : Form
         root.Controls.Add(Group("사용할 언어 (자동 판정·후보)", Flow(en, ko, ja)));
         root.Controls.Add(Group("일본어 문맥에서 Space", Flow(spaceCommit, spaceContinue)));
         root.Controls.Add(Group("알림", Flow(focusNotice)));
+        root.Controls.Add(Group("입력칸 밖", Flow(passOutside, new Label { Text = "글자 커서가 없는 곳에서는 조합하지 않습니다. 어떤 앱의 입력칸에서 IME가 안 켜지면 끄세요.", AutoSize = true, ForeColor = SystemColors.GrayText })));
 
         var add = new Button { Text = "추가", AutoSize = true };
         var browse = new Button { Text = "찾아보기…", AutoSize = true };
@@ -270,6 +272,7 @@ class SettingsForm : Form
         spaceContinue.Checked = space == "continue";
         spaceCommit.Checked = !spaceContinue.Checked;
         focusNotice.Checked = !(Get(data, "focus_notice") is bool && !(bool)Get(data, "focus_notice"));
+        passOutside.Checked = !(Get(data, "pass_outside_text") is bool && !(bool)Get(data, "pass_outside_text"));
         var list = Get(data, "disabled_apps") as IEnumerable;
         if (list != null)
             foreach (var o in list)
@@ -289,6 +292,7 @@ class SettingsForm : Form
         data["languages"] = new Dictionary<string, object> { { "ko", ko.Checked }, { "ja", ja.Checked } };
         data["ja_space"] = spaceContinue.Checked ? "continue" : "commit";
         data["focus_notice"] = focusNotice.Checked;
+        data["pass_outside_text"] = passOutside.Checked;
         var list = new List<string>();
         foreach (var o in apps.Items) list.Add((string)o);
         data["disabled_apps"] = list;

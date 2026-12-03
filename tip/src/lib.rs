@@ -275,7 +275,7 @@ impl TextService_Impl {
     fn call(&self, req: &Request) -> Option<Response> {
         // 확정에 관계된 키(Space, Enter, Esc, Backspace)와 그 밖의 요청은 쉬는 중에도 시도한다
         let urgent = match req {
-            Request::Test { key } | Request::Key { key } => matches!(key.vk, 0x08 | 0x0D | 0x1B | 0x20),
+            Request::Test { key, .. } | Request::Key { key, .. } => matches!(key.vk, 0x08 | 0x0D | 0x1B | 0x20),
             _ => true,
         };
         if !urgent && self.offline_until.get().is_some_and(|t| Instant::now() < t) {
@@ -302,7 +302,7 @@ impl TextService_Impl {
                     c.transact(&Request::Hello { app: app_name() })?;
                     c.transact(&Request::Reset)?;
                     for key in keys {
-                        c.transact(&Request::Key { key })?;
+                        c.transact(&Request::Key { key, outside: false })?;
                     }
                     Ok(())
                 })();
@@ -835,12 +835,16 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         if is_left_shift(wparam, lparam) {
             return Ok(false.into());
         }
+        let mut outside = false;
         if let Ok(ctx) = pic.ok() {
-            if !self.composing() && self.input_off(ctx) {
-                return Ok(false.into());
+            if !self.composing() {
+                if self.input_off(ctx) {
+                    return Ok(false.into());
+                }
+                outside = outside_text(ctx);
             }
         }
-        let Some(t) = self.call(&Request::Test { key: request_key(wparam) }) else {
+        let Some(t) = self.call(&Request::Test { key: request_key(wparam), outside }) else {
             return Ok(false.into());
         };
         // flush_first면 OnKeyDown에서 확정한 뒤 키를 앱에 넘긴다
@@ -882,7 +886,9 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         if is_modifier_vk(key.vk) {
             return Ok(false.into());
         }
-        let Some(t) = self.call(&Request::Test { key }) else {
+        // 글자를 넣을 곳이 아닌 데(탐색기 파일 목록 등): 백엔드가 설정에 따라 키를 앱에 넘긴다
+        let outside = !self.composing() && outside_text(ctx);
+        let Some(t) = self.call(&Request::Test { key, outside }) else {
             return Ok(self.offline_key(ctx, key).into());
         };
         // JUCE 앱, 새 조합의 첫 키: 앱이 알려 둔 위치를 지금 입력칸 기준으로 다시 받는다 (Tab으로 노트 이동)
@@ -904,7 +910,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
             return Ok(false.into());
         }
         let window_was_open = self.window_open.get();
-        let Some(r) = self.call(&Request::Key { key }) else {
+        let Some(r) = self.call(&Request::Key { key, outside }) else {
             return Ok(self.offline_key(ctx, key).into());
         };
         if !r.eaten {
@@ -951,7 +957,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                 return Ok(false.into());
             }
             let key = Key { vk: VK_HANGUL, shift: false, caps: false, ctrl: false, alt: false };
-            let Some(r) = self.call(&Request::Key { key }) else { return Ok(false.into()) };
+            let Some(r) = self.call(&Request::Key { key, outside: false }) else { return Ok(false.into()) };
             if !r.eaten {
                 return Ok(false.into());
             }
@@ -1292,6 +1298,51 @@ fn floating_diag(anchor: Option<RECT>) {
         out += &format!(" mouse={},{}", cur.x, cur.y);
     }
     debug_note(&out);
+}
+
+/// 창이나 그 부모(8단계까지)가 Edit 계열 입력칸인가.
+fn in_edit_window(mut hwnd: windows::Win32::Foundation::HWND) -> bool {
+    for _ in 0..8 {
+        if hwnd.0.is_null() {
+            break;
+        }
+        let mut buf = [0u16; 128];
+        let n = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
+        let class = String::from_utf16_lossy(&buf[..n]).to_ascii_lowercase();
+        if class == "edit" || class.starts_with("windowsforms10.edit") || class.starts_with("richedit") {
+            return true;
+        }
+        hwnd = unsafe { GetParent(hwnd) }.unwrap_or_default();
+    }
+    false
+}
+
+/// 포커스가 글자를 넣는 곳이 아닌가 (조합 중이 아닐 때 묻는다). 탐색기 파일 목록, Cubase 본 창처럼 TSF를 직접
+/// 지원하지 않는 창에도 Windows가 옛 방식(CUAS) 입력 문맥을 만들어 주어, 그대로면 글자 키가 조합으로 들어간다.
+/// 아래를 모두 만족하면 그렇다고 본다:
+/// - 문맥이 CUAS가 만든 짧게 쓰는 문서 (TS_SS_TRANSITORY). TSF를 지원하는 앱(메모장·브라우저·Word)은 해당 없음
+/// - 이 스레드에 시스템 캐럿(글자 커서)이 없음
+/// - 포커스·활성 뷰가 Edit 계열 창이 아님
+/// - 조합 창 방식으로 다루는 앱(카카오톡, JUCE, 배운 창 클래스)이 아님 (커서를 직접 그리는 입력칸)
+fn outside_text(context: &ITfContext) -> bool {
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO};
+    let transitory = unsafe { context.GetStatus() }.map(|st| st.dwStaticFlags & TS_SS_TRANSITORY != 0).unwrap_or(false);
+    if !transitory {
+        return false;
+    }
+    let mut gti = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    let caret = unsafe { GetGUIThreadInfo(GetCurrentThreadId(), &mut gti) }.is_ok() && !gti.hwndCaret.0.is_null();
+    let class = focus_class();
+    let focus = unsafe { GetFocus() };
+    let view = unsafe { context.GetActiveView() }.and_then(|v| unsafe { v.GetWnd() }).unwrap_or_default();
+    let edit = in_edit_window(focus) || in_edit_window(view);
+    let special = juce::is_juce_class(&class) || legacy_floating(context);
+    let outside = !caret && !edit && !special;
+    if debug_enabled() {
+        debug_note(&format!("outside_text={outside} (transitory, caret={caret}, edit={edit}, special={special}, class={class})"));
+    }
+    outside
 }
 
 fn legacy_floating(context: &ITfContext) -> bool {

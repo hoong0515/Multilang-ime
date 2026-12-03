@@ -121,11 +121,17 @@ fn handle_client(h: PipeHandle, models: &'static Models, history: SharedHistory,
         let off = session.app_off(&settings);
         let mut resp = match req {
             // 한/영 키(VK_HANGUL): 언어 고정 순환
-            Ok(Request::Test { key }) if key.vk == VK_HANGUL && !off => Response { eaten: true, ..Default::default() },
-            Ok(Request::Key { key }) if key.vk == VK_HANGUL && !off => session.cycle_lock(&settings),
+            Ok(Request::Test { key, .. }) if key.vk == VK_HANGUL && !off => Response { eaten: true, ..Default::default() },
+            Ok(Request::Key { key, .. }) if key.vk == VK_HANGUL && !off => session.cycle_lock(&settings),
             Ok(Request::Test { .. } | Request::Key { .. }) if off || en_locked => Response::default(),
-            Ok(Request::Test { key }) => session.test(&key),
-            Ok(Request::Key { key }) => session.key(&key),
+            // 글자를 넣을 곳이 아닌 데서는 조합을 시작하지 않고 키를 앱에 넘긴다 (탐색기 목록 이동, 단축키). 설정으로 끌 수 있다
+            Ok(Request::Test { outside: true, .. } | Request::Key { outside: true, .. })
+                if settings.pass_outside_text && !session.is_composing() =>
+            {
+                Response::default()
+            }
+            Ok(Request::Test { key, .. }) => session.test(&key),
+            Ok(Request::Key { key, .. }) => session.key(&key),
             Ok(Request::Hello { app }) => {
                 if pipe::valid_app_name(&app) {
                     session.app = app;
