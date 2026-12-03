@@ -52,6 +52,8 @@ const LATTICE_K: usize = 3;
 /// 개인 데이터 측정 (2026-12-03): 훈령식으로 바꿔 쓴 일본어 토큰 오판 41.9% → 약 3%, 영어 오판 증가는 대부분
 /// 원문에서 로마자로 적은 일본어(syaberenai 등).
 const CANON_MARGIN: f64 = 2.0;
+/// 섞인 후보의 영어 구간으로 인정할 최소 단어 빈도 (zipf).
+const PLAUSIBLE_EN_ZIPF: f64 = 2.0;
 const CANON_EN_KNOWN: f64 = 1.5;
 
 pub type Form = Vec<(Lang, usize)>;
@@ -224,6 +226,21 @@ impl<'m> Detector<'m> {
 
     pub fn params(&self) -> &Params {
         &self.p
+    }
+
+    /// 여러 언어가 섞인 후보의 한 구간이 사람이 실제로 칠 법한가 (후보창에서 칠 일 없는 조합을 거를 때).
+    /// - 한국어: 홀로 남은 자모가 없다 (ㅋㅋ·ㅠㅠ 같은 표현용 자모만 허용)
+    /// - 영어: 사전에 있는 단어이거나 대문자 두 글자 이상 약어(API)
+    /// - 일본어: 가나가 남김없이 만들어진다
+    pub fn segment_plausible(&self, lang: Lang, keys: &str) -> bool {
+        match lang {
+            Lang::Ko => compose(keys).orphan_list.iter().all(|j| EXPRESSIVE_JAMO.contains(*j)),
+            Lang::En => {
+                let low = keys.to_lowercase();
+                self.m.en_zipf.get(&low).copied().unwrap_or(0.0) >= PLAUSIBLE_EN_ZIPF || (is_upper(keys) && keys.chars().count() >= 2)
+            }
+            Lang::Ja => parse(keys).leftover == 0,
+        }
     }
 
     /// 직전에 같은 언어로 확정한 단어 수(run)를 알려 준다. 길게 이어질수록 다른 언어로 바뀌기 어렵게 한다.

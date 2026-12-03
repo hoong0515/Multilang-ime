@@ -1502,21 +1502,23 @@ impl<'m> Session<'m> {
             add(&mut out, ch.clone());
             add(&mut out, Choice { texts: vec![fullwidth(keys)], label: FULLWIDTH.into(), group: SYM_GROUP.into(), ..ch });
         }
-        // 여러 언어가 섞인 후보 (깨진 한글이 섞인 것은 맨 뒤)
+        // 여러 언어가 섞인 후보: 모든 구간이 칠 법한 것만 (ariga새ㅕ, dkㄴ녕 같은 조합은 뺀다).
+        // 자동 판정이 고른 형태는 언제나 남긴다 (지금 보이는 것을 후보창에서 다시 고를 수 있게).
         let mut mixed = 0;
         for c in all.iter().filter(|c| c.form.len() > 1) {
             if mixed >= 3 {
                 break;
             }
-            let ch = self.choice(c);
-            if has_broken_hangul(c) {
-                broken.push(ch);
-            } else {
-                mixed += 1;
-                add(&mut out, ch);
+            let plausible = c.segments.iter().all(|s| s.lang.is_none_or(|l| self.det.segment_plausible(l, &s.keys)));
+            if !plausible && c.form != t.chosen.form {
+                continue;
             }
+            mixed += 1;
+            let ch = self.choice(c);
+            add(&mut out, ch);
         }
-        for ch in broken.into_iter().take(2) {
+        // 깨진 한글 한 언어 후보는 판정이 그것을 골랐을 때만
+        for ch in broken.into_iter().filter(|ch| ch.cand.form == t.chosen.form) {
             add(&mut out, Choice { group: "mix".into(), ..ch });
         }
         // Ctrl+Delete로 숨긴 후보는 빼되, 하나도 남지 않게 하지는 않는다 (사전 후보는 사전에서 따로 뺀다)
@@ -1930,6 +1932,26 @@ mod tests {
         let ja = Choice { group: "ja".into(), label: "ja".into(), ..full.clone() };
         let list = regroup(vec![ja.clone(), full.clone(), half.clone(), ja]);
         assert_eq!(list.iter().map(|c| c.group.as_str()).collect::<Vec<_>>(), vec!["ja", "ja", "en", SYM_GROUP]);
+    }
+
+    #[test]
+    fn implausible_mixed_candidates_are_dropped() {
+        let Some(m) = models() else { return };
+        let mut s = session(&m);
+        for keys in ["arigatou", "dkssud", "watashiha", "hello"] {
+            s.reset();
+            type_keys(&mut s, keys);
+            for c in s.candidate_list() {
+                if c.cand.form.len() > 1 || c.group == "mix" {
+                    let ok = c.cand.segments.iter().all(|g| g.lang.is_none_or(|l| s.det.segment_plausible(l, &g.keys)));
+                    assert!(ok, "{keys}: {}", c.text());
+                }
+            }
+        }
+        // 칠 법한 섞인 형태는 남는다
+        s.reset();
+        type_keys(&mut s, "APIfmf");
+        assert!(s.candidate_list().iter().any(|c| c.text() == "API를"));
     }
 
     #[test]
