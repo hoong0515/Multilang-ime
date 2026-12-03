@@ -1814,6 +1814,8 @@ impl<'m> Session<'m> {
     /// - 바꾼 부분: 그 부분 키만 따로 쳐도 반영되게 PICK_WEIGHT로.
     /// 사전 후보가 섞였거나 형태 길이가 입력과 맞지 않으면(기호 덩어리 등) 입력 전체는 남기지 않는다.
     fn learn_parts(&self, ps: &Parts) {
+        // 자동 판정의 형태 (바꿔 골랐으면 감점). decide는 학습 기록을 잠그므로 먼저 구한다.
+        let auto = self.det.decide(&self.keys, self.prev).tokens.first().map(|t| t.chosen.form.clone());
         let Ok(mut h) = self.history.lock() else { return };
         let mut whole: Form = Vec::new();
         let mut usable = true;
@@ -1838,6 +1840,9 @@ impl<'m> Session<'m> {
         let len: usize = whole.iter().map(|&(_, n)| n).sum();
         if usable && len == self.keys.chars().count() {
             h.record_n(&self.keys, &whole, if changed { PICK_WEIGHT } else { 1 });
+            if let Some(a) = auto.filter(|a| changed && *a != whole) {
+                h.record_wrong(&self.keys, &a, 1);
+            }
         }
         if let Some(p) = &self.history_path {
             let _ = h.save(p);
@@ -1924,9 +1929,19 @@ impl<'m> Session<'m> {
             }
             // 학습: 확정한 형태를 기록하고 저장한다 (사전 후보는 판정 학습에 넣지 않는다).
             // 후보창에서 직접 고른 것은 PICK_WEIGHT번 친 것으로: 한 번 고치면 바로 반영되게.
+            // 후보창에서 자동 판정과 다른 형태를 골랐으면 자동 판정의 형태를 감점한다 (같은 실수 반복을 줄인다).
+            // decide는 학습 기록을 잠그므로 잠그기 전에 구한다.
+            let auto = if deliberate && c.label != DICT && self.learn {
+                self.det.decide(&self.keys, self.prev).tokens.first().map(|t| t.chosen.form.clone()).filter(|f| *f != c.cand.form)
+            } else {
+                None
+            };
             if c.label == DICT || !self.learn {
             } else if let Ok(mut h) = self.history.lock() {
                 h.record_n(&self.keys, &c.cand.form, if deliberate { PICK_WEIGHT } else { 1 });
+                if let Some(a) = &auto {
+                    h.record_wrong(&self.keys, a, 1);
+                }
                 if let Some(p) = &self.history_path {
                     let _ = h.save(p);
                 }

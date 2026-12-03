@@ -110,10 +110,55 @@ impl Decision {
 }
 
 /// 사용자 선택 기록 (대소문자를 구분해 기억, 대소문자만 다른 기록은 절반 반영).
+/// - 입력 전체: "친 키 → 확정한 형태" 횟수와 마지막으로 고른 순번(최근성).
+/// - 구간: 형태의 각 구간 "키 → 언어" 횟수 (단어 안 학습: APIfmf에서 고친 fmf가 SDKfmf에도 반영).
+/// - 감점: 후보창에서 바꿔 고른 원래 1위 형태 (같은 실수 반복을 줄인다).
 #[derive(Default)]
 pub struct History {
     exact: HashMap<String, HashMap<Form, u32>>,
     folded: HashMap<String, HashMap<Form, u32>>,
+    /// (키 소문자, 언어) → 횟수. exact에서 다시 만든다 (파일에 따로 두지 않는다).
+    seg: HashMap<(String, Lang), u32>,
+    /// 키 소문자 → (형태 → 감점 횟수)
+    neg: HashMap<String, HashMap<Form, u32>>,
+    /// 키 소문자 → (형태, 고른 순번): 마지막으로 고른 형태
+    last: HashMap<String, (Form, u64)>,
+    /// 기록할 때마다 하나씩 오르는 순번
+    tick: u64,
+}
+
+/// 구간 학습에 쓰는 최소 구간 길이 (한두 글자 구간은 너무 흔해 학습하지 않는다).
+const SEG_MIN: usize = 3;
+
+#[derive(Serialize, Deserialize)]
+struct HistoryFile {
+    rows: Vec<(String, Form, u32)>,
+    #[serde(default)]
+    neg: Vec<(String, Form, u32)>,
+    #[serde(default)]
+    last: Vec<(String, Form, u64)>,
+    #[serde(default)]
+    tick: u64,
+}
+
+fn form_segments(keys: &str, form: &Form) -> Vec<(String, Lang)> {
+    // 여러 언어가 섞인 형태의 구간만 (한 언어 토큰까지 구간으로 배우면 다른 토큰 안에 엉뚱한 분할이 생긴다)
+    if form.len() < 2 {
+        return Vec::new();
+    }
+    let cs: Vec<char> = keys.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    for &(l, n) in form {
+        if i + n > cs.len() {
+            return Vec::new();
+        }
+        if n >= SEG_MIN {
+            out.push((cs[i..i + n].iter().collect::<String>().to_lowercase(), l));
+        }
+        i += n;
+    }
+    out
 }
 
 impl History {
@@ -125,6 +170,16 @@ impl History {
     pub fn record_n(&mut self, keys: &str, form: &Form, n: u32) {
         *self.exact.entry(keys.to_string()).or_default().entry(form.clone()).or_default() += n;
         *self.folded.entry(keys.to_lowercase()).or_default().entry(form.clone()).or_default() += n;
+        for s in form_segments(keys, form) {
+            *self.seg.entry(s).or_default() += n;
+        }
+        self.tick += 1;
+        self.last.insert(keys.to_lowercase(), (form.clone(), self.tick));
+    }
+
+    /// 후보창에서 이 형태 대신 다른 것을 골랐다 (자동 판정이 틀림): 감점을 기록한다.
+    pub fn record_wrong(&mut self, keys: &str, form: &Form, n: u32) {
+        *self.neg.entry(keys.to_lowercase()).or_default().entry(form.clone()).or_default() += n;
     }
 
     pub fn count(&self, keys: &str, form: &Form) -> f64 {
@@ -133,24 +188,73 @@ impl History {
         ne + 0.5 * (nf - ne)
     }
 
-    /// 파일로 저장 (항목: [키 입력, 형태, 횟수]). 대소문자 무시 집계는 읽을 때 다시 만든다.
+    pub fn wrong(&self, keys: &str, form: &Form) -> f64 {
+        self.neg.get(&keys.to_lowercase()).and_then(|m| m.get(form)).copied().unwrap_or(0) as f64
+    }
+
+    /// 이 키에서 마지막으로 고른 형태가 이것인가.
+    pub fn is_last(&self, keys: &str, form: &Form) -> bool {
+        self.last.get(&keys.to_lowercase()).is_some_and(|(f, _)| f == form)
+    }
+
+    /// 구간 "키 → 언어" 횟수와, 그 키를 다른 언어로 고른 횟수.
+    pub fn seg_counts(&self, keys: &str, lang: Lang) -> (f64, f64) {
+        if keys.chars().count() < SEG_MIN {
+            return (0.0, 0.0);
+        }
+        let k = keys.to_lowercase();
+        let mut this = 0.0;
+        let mut other = 0.0;
+        for l in [Lang::En, Lang::Ko, Lang::Ja] {
+            let n = self.seg.get(&(k.clone(), l)).copied().unwrap_or(0) as f64;
+            if l == lang {
+                this += n;
+            } else {
+                other += n;
+            }
+        }
+        (this, other)
+    }
+
+    /// 파일로 저장. 대소문자 무시 집계와 구간 집계는 읽을 때 다시 만든다.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        let rows: Vec<(&String, &Form, u32)> =
-            self.exact.iter().flat_map(|(k, m)| m.iter().map(move |(f, n)| (k, f, *n))).collect();
-        let text = serde_json::to_string(&rows).map_err(std::io::Error::other)?;
+        let file = HistoryFile {
+            rows: self.exact.iter().flat_map(|(k, m)| m.iter().map(move |(f, n)| (k.clone(), f.clone(), *n))).collect(),
+            neg: self.neg.iter().flat_map(|(k, m)| m.iter().map(move |(f, n)| (k.clone(), f.clone(), *n))).collect(),
+            last: self.last.iter().map(|(k, (f, t))| (k.clone(), f.clone(), *t)).collect(),
+            tick: self.tick,
+        };
+        let text = serde_json::to_string(&file).map_err(std::io::Error::other)?;
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, text)?;
         std::fs::rename(&tmp, path)
     }
 
+    /// 읽기. 예전 형식([키, 형태, 횟수] 목록)도 읽는다.
     pub fn load(path: &Path) -> Self {
         let mut h = History::default();
         let Ok(text) = std::fs::read_to_string(path) else { return h };
-        let Ok(rows) = serde_json::from_str::<Vec<(String, Form, u32)>>(&text) else { return h };
-        for (k, f, n) in rows {
+        let file = match serde_json::from_str::<HistoryFile>(&text) {
+            Ok(f) => f,
+            Err(_) => match serde_json::from_str::<Vec<(String, Form, u32)>>(&text) {
+                Ok(rows) => HistoryFile { rows, neg: Vec::new(), last: Vec::new(), tick: 0 },
+                Err(_) => return h,
+            },
+        };
+        for (k, f, n) in file.rows {
             *h.exact.entry(k.clone()).or_default().entry(f.clone()).or_default() += n;
-            *h.folded.entry(k.to_lowercase()).or_default().entry(f).or_default() += n;
+            *h.folded.entry(k.to_lowercase()).or_default().entry(f.clone()).or_default() += n;
+            for s in form_segments(&k, &f) {
+                *h.seg.entry(s).or_default() += n;
+            }
         }
+        for (k, f, n) in file.neg {
+            *h.neg.entry(k).or_default().entry(f).or_default() += n;
+        }
+        for (k, f, t) in file.last {
+            h.last.insert(k, (f, t));
+        }
+        h.tick = file.tick;
         h
     }
 
@@ -180,7 +284,33 @@ pub struct Detector<'m> {
     switch_scale: f64,
     /// 글자 뒤의 '-'를 토큰 안에 둔다 (일본어 장음 ー: ko-hi- -> コーヒー). 평가와 맞추기 위해 기본은 끔.
     pub dash_in_tokens: bool,
+    /// 학습 가중치 (examples/accuracy.rs로 잰다)
+    pub tune: Tune,
 }
+
+/// 학습 기록을 판정에 반영하는 가중치.
+#[derive(Clone, Copy, Debug)]
+pub struct Tune {
+    /// 구간 학습 (단어 안): seg × (ln(1+이 언어) − ln(1+다른 언어))
+    pub seg: f64,
+    /// 감점: wrong × ln(1+바꿔 고른 횟수)
+    pub wrong: f64,
+    /// 이 키에서 마지막으로 고른 형태에 더하는 점수
+    pub recent: f64,
+}
+
+impl Default for Tune {
+    fn default() -> Self {
+        Tune { seg: TUNE_SEG, wrong: TUNE_WRONG, recent: TUNE_RECENT }
+    }
+}
+
+// 개인 데이터 학습 시뮬레이션 (examples/accuracy.rs, 2026-12-03, 구간 학습은 섞인 형태에서만):
+//   없음(0,0,0): 한영 0.509% / 일 4.090%, 반복 155 / 28, 단어 안 55 / 147
+//   (2,3,2):     한영 0.487% / 일 3.593%, 반복 105 / 17, 단어 안 32 / 100
+pub const TUNE_SEG: f64 = 2.0;
+pub const TUNE_WRONG: f64 = 3.0;
+pub const TUNE_RECENT: f64 = 2.0;
 
 /// 같은 언어가 이어진 단어 수에 따른 전환 벌점 가중치 (공개·트윗 데이터에서 0.3이 어느 셋도 나빠지지 않음).
 pub const MOMENTUM: f64 = 0.3;
@@ -221,6 +351,7 @@ impl<'m> Detector<'m> {
             ja_memo: RefCell::new(HashMap::new()),
             switch_scale: 1.0,
             dash_in_tokens: false,
+            tune: Tune::default(),
         }
     }
 
@@ -435,7 +566,10 @@ impl<'m> Detector<'m> {
         }
         for j in min_len(start)..=n {
             if may_end(start, 0, j) {
-                let s = self.score(start, &keys_slice(&cs, 0, j));
+                let k0 = keys_slice(&cs, 0, j);
+                // 토큰 전체(j == n)는 입력 전체 학습이 따로 맞추므로 구간 학습은 나뉜 구간에만
+                let bonus = if j < n { self.seg_bonus(start, &k0) } else { 0.0 };
+                let s = self.score(start, &k0) + bonus;
                 push(&mut best, j, start, s, vec![(start, 0, j)]);
             }
         }
@@ -473,7 +607,7 @@ impl<'m> Detector<'m> {
                                     continue;
                                 }
                                 let seg = keys_slice(&cs, j, k);
-                                let mut v = sc + self.suffix(l2, &seg) - self.p.split - extra;
+                                let mut v = sc + self.suffix(l2, &seg) + self.seg_bonus(l2, &seg) - self.p.split - extra;
                                 if l2 == Lang::Ja && l == Lang::En {
                                     let kana = Self::render(Lang::Ja, &seg);
                                     if JA_EDGE.iter().any(|e| kana.starts_with(e)) {
@@ -530,9 +664,30 @@ impl<'m> Detector<'m> {
                 if cnt > 0.0 {
                     c.score += self.p.history * cnt.ln_1p();
                 }
+                // 후보창에서 바꿔 고른 원래 형태는 감점, 마지막으로 고른 형태는 조금 더
+                let wrong = h.wrong(keys, &c.form);
+                if wrong > 0.0 {
+                    c.score -= self.tune.wrong * wrong.ln_1p();
+                }
+                if self.tune.recent != 0.0 && h.is_last(keys, &c.form) {
+                    c.score += self.tune.recent;
+                }
             }
         }
         out
+    }
+
+    /// 단어 안 학습: 구간 "키 → 언어"를 전에 이 언어로 고른 만큼 더하고, 다른 언어로 고른 만큼 뺀다.
+    fn seg_bonus(&self, lang: Lang, keys: &str) -> f64 {
+        if self.tune.seg == 0.0 {
+            return 0.0;
+        }
+        let Some(h) = self.history.as_ref().and_then(|h| h.lock().ok()) else { return 0.0 };
+        let (this, other) = h.seg_counts(keys, lang);
+        if this == 0.0 && other == 0.0 {
+            return 0.0;
+        }
+        self.tune.seg * (this.ln_1p() - other.ln_1p())
     }
 
     fn ctx(&self, c: &Candidate, prev: Option<Lang>) -> f64 {
@@ -671,4 +826,61 @@ pub fn tokenize(s: &str) -> Vec<String> {
         out.push(cur);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn models() -> Option<Models> {
+        Models::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/engine_model.json")).ok()
+    }
+
+    #[test]
+    fn history_file_old_and_new_format() {
+        let dir = std::env::temp_dir();
+        let old = dir.join(format!("ml-hist-old-{}.json", std::process::id()));
+        std::fs::write(&old, r#"[["APIfmf",[["en",3],["ko",3]],2]]"#).unwrap();
+        let mut h = History::load(&old);
+        assert_eq!(h.count("APIfmf", &vec![(Lang::En, 3), (Lang::Ko, 3)]), 2.0);
+        assert_eq!(h.seg_counts("fmf", Lang::Ko), (2.0, 0.0));
+        // 새 형식으로 저장하고 다시 읽으면 감점·최근성도 남는다
+        h.record("APIfmf", &vec![(Lang::En, 3), (Lang::Ko, 3)]);
+        h.record_wrong("APIfmf", &vec![(Lang::En, 6)], 1);
+        h.save(&old).unwrap();
+        let h2 = History::load(&old);
+        assert_eq!(h2.wrong("apifmf", &vec![(Lang::En, 6)]), 1.0);
+        assert!(h2.is_last("APIfmf", &vec![(Lang::En, 3), (Lang::Ko, 3)]));
+        let _ = std::fs::remove_file(&old);
+    }
+
+    #[test]
+    fn segments_only_from_mixed_forms() {
+        let mut h = History::default();
+        h.record("hello", &vec![(Lang::En, 5)]);
+        assert_eq!(h.seg_counts("hello", Lang::En), (0.0, 0.0));
+        h.record("APIfmf", &vec![(Lang::En, 3), (Lang::Ko, 3)]);
+        assert_eq!(h.seg_counts("FMF", Lang::Ko), (1.0, 0.0));
+        assert_eq!(h.seg_counts("fmf", Lang::En), (0.0, 1.0));
+    }
+
+    #[test]
+    fn learned_segment_helps_new_token_and_wrong_pick_is_penalized() {
+        let Some(m) = models() else { return };
+        let hist = Arc::new(Mutex::new(History::default()));
+        let mut det = Detector::new(&m, vec![Lang::En, Lang::Ko, Lang::Ja]);
+        det.history = Some(hist.clone());
+        let score_of = |det: &Detector, keys: &str, form: &Form| det.candidates(keys).iter().find(|c| c.form == *form).map(|c| c.score);
+        let mixed: Form = vec![(Lang::En, 3), (Lang::Ko, 3)];
+        let before = score_of(&det, "SDKfmf", &mixed).expect("mixed candidate");
+        hist.lock().unwrap().record_n("APIfmf", &mixed, 3);
+        let after = score_of(&det, "SDKfmf", &mixed).expect("mixed candidate");
+        assert!(after > before, "in-word learning should raise SDK|fmf: {before} -> {after}");
+        // 감점: 바꿔 고른 원래 형태의 점수가 내려간다
+        let en: Form = vec![(Lang::En, 6)];
+        let b = score_of(&det, "SDKfmf", &en).expect("en");
+        hist.lock().unwrap().record_wrong("SDKfmf", &en, 1);
+        let a = score_of(&det, "SDKfmf", &en).expect("en");
+        assert!(a < b);
+    }
 }
