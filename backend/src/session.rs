@@ -278,6 +278,8 @@ pub struct MozcBridge {
     typed: Option<String>,
     /// false면 확정해도 Mozc가 학습하지 않는다 (샌드박스·낮은 무결성 클라이언트).
     learn: bool,
+    /// 앞 문맥: 바로 전에 확정한 일본어 (Mozc preceding_text). 바뀌면 변환 캐시를 비운다.
+    context: Option<String>,
 }
 
 /// Mozc의 조합 문자열과 우리 가나가 같은가. Mozc는 끝의 n을 전각 'ｎ'으로 두었다가 변환할 때 ん으로 바꾼다.
@@ -293,7 +295,19 @@ fn same_kana(mozc: &str, ours: &str) -> bool {
 
 impl MozcBridge {
     pub fn new(server: Option<PathBuf>) -> Self {
-        Self { server, session: None, failed_at: None, cache: HashMap::new(), typed: None, learn: true }
+        Self { server, session: None, failed_at: None, cache: HashMap::new(), typed: None, learn: true, context: None }
+    }
+
+    /// 앞 문맥을 바꾼다 (None: 없음). 같은 가나도 문맥에 따라 변환이 달라지므로 캐시를 비운다.
+    pub fn set_context(&mut self, ctx: Option<String>) {
+        if self.context == ctx {
+            return;
+        }
+        self.context = ctx.clone();
+        self.cache.clear();
+        if let Some(s) = self.session.as_mut() {
+            s.preceding_text = ctx;
+        }
     }
 
     fn ensure(&mut self) -> bool {
@@ -312,7 +326,8 @@ impl MozcBridge {
             return false;
         }
         match mozc::Client::attach(&server).and_then(mozc::Session::new) {
-            Ok(s) => {
+            Ok(mut s) => {
+                s.preceding_text = self.context.clone();
                 crate::log("mozc: connected");
                 self.session = Some(s);
                 self.typed = None;
@@ -827,7 +842,14 @@ pub struct Session<'m> {
     learn: bool,
     /// 이 연결의 프로그램 실행 파일 이름 (Hello)
     pub app: String,
+    /// 앞 문맥으로 쓸, 바로 전에 확정한 일본어와 그 시각 (CONTEXT_TTL이 지나거나 다른 언어를 확정하면 버린다)
+    ja_context: Option<(String, Instant)>,
 }
+
+/// 앞 문맥을 쓰는 시간. 입력칸을 옮긴 것을 백엔드가 늘 알지는 못하므로, 잠깐 쉬면 버린다.
+const CONTEXT_TTL: Duration = Duration::from_secs(20);
+/// 앞 문맥으로 넘기는 최대 글자 수.
+const CONTEXT_CHARS: usize = 20;
 
 impl<'m> Session<'m> {
     pub fn new(models: &'m Models, history: SharedHistory, history_path: Option<PathBuf>, mozc_server: Option<PathBuf>) -> Self {
@@ -851,6 +873,30 @@ impl<'m> Session<'m> {
             mozc: MozcBridge::new(mozc_server),
             learn: true,
             app: String::new(),
+            ja_context: None,
+        }
+    }
+
+    /// 확정한 결과로 앞 문맥을 고친다: 일본어로 끝나면 이어 붙여 기억, 아니면 버린다.
+    fn note_commit_context(&mut self, text: &str, segs: &[PreeditSegment]) {
+        let ends_ja = segs.iter().rev().find(|s| !s.text.trim().is_empty()).is_some_and(|s| s.lang == "ja");
+        if ends_ja {
+            let prev = self.ja_context.take().filter(|(_, t)| t.elapsed() < CONTEXT_TTL).map(|(s, _)| s).unwrap_or_default();
+            let joined = format!("{prev}{text}");
+            let tail: String = joined.chars().rev().take(CONTEXT_CHARS).collect::<Vec<_>>().into_iter().rev().collect();
+            self.ja_context = Some((tail.clone(), Instant::now()));
+            self.mozc.set_context(Some(tail));
+        } else {
+            self.ja_context = None;
+            self.mozc.set_context(None);
+        }
+    }
+
+    /// 오래된 앞 문맥을 버린다 (키를 받을 때마다).
+    fn expire_context(&mut self) {
+        if self.ja_context.as_ref().is_some_and(|(_, t)| t.elapsed() >= CONTEXT_TTL) {
+            self.ja_context = None;
+            self.mozc.set_context(None);
         }
     }
 
@@ -1047,6 +1093,7 @@ impl<'m> Session<'m> {
     }
 
     pub fn key(&mut self, k: &Key) -> Response {
+        self.expire_context();
         // 부분 변환 중 Shift+←/→: 일본어 문절의 경계를 옮긴다 (일본어 문절이 아니면 그냥 포커스 이동)
         if self.parts.is_some() && k.shift && !k.ctrl && !k.alt && (k.vk == VK_LEFT || k.vk == VK_RIGHT) && self.resize_part(k.vk == VK_RIGHT) {
             return self.respond();
@@ -1335,6 +1382,9 @@ impl<'m> Session<'m> {
 
     pub fn reset(&mut self) -> Response {
         self.clear();
+        // 입력칸이 바뀌었거나 앱이 조합을 끊었다: 앞 문맥도 버린다
+        self.ja_context = None;
+        self.mozc.set_context(None);
         Response::default()
     }
 
@@ -1893,6 +1943,10 @@ impl<'m> Session<'m> {
         if !tail.is_empty() {
             segs.push(seg(tail, if tail == "\u{3000}" { "ja" } else { "other" }));
         }
+        // 다음 일본어 변환의 앞 문맥 (샌드박스 연결은 남기지 않는다)
+        if self.learn {
+            self.note_commit_context(&text, &segs);
+        }
         self.clear();
         Response { eaten: true, commit: Some(text), commit_segments: segs, ..Default::default() }
     }
@@ -2051,6 +2105,26 @@ mod tests {
         let ja = Choice { group: "ja".into(), label: "ja".into(), ..full.clone() };
         let list = regroup(vec![ja.clone(), full.clone(), half.clone(), ja]);
         assert_eq!(list.iter().map(|c| c.group.as_str()).collect::<Vec<_>>(), vec!["ja", "ja", "en", SYM_GROUP]);
+    }
+
+    #[test]
+    fn japanese_commit_becomes_context() {
+        let Some(m) = models() else { return };
+        let mut s = session(&m);
+        type_keys(&mut s, "watashiha");
+        s.key(&key(VK_SPACE, false));
+        assert_eq!(s.ja_context.as_ref().map(|c| c.0.as_str()), Some("わたしは\u{3000}"));
+        assert_eq!(s.mozc.context.as_deref(), Some("わたしは\u{3000}"));
+        // 다른 언어를 확정하면 버린다
+        type_keys(&mut s, "hello");
+        s.key(&key(VK_RETURN, false));
+        assert!(s.ja_context.is_none() && s.mozc.context.is_none());
+        // reset(입력칸 바뀜)도 버린다
+        type_keys(&mut s, "watashiha");
+        s.key(&key(VK_RETURN, false));
+        assert!(s.ja_context.is_some());
+        s.reset();
+        assert!(s.ja_context.is_none());
     }
 
     #[test]
