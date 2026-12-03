@@ -286,6 +286,8 @@ pub struct Detector<'m> {
     pub dash_in_tokens: bool,
     /// 학습 가중치 (examples/accuracy.rs로 잰다)
     pub tune: Tune,
+    /// 앱별 언어 경향: 후보가 시작하는 언어에 더하는 점수 [en, ko, ja] (backend applangs)
+    pub prior: Option<[f64; 3]>,
 }
 
 /// 학습 기록을 판정에 반영하는 가중치.
@@ -352,6 +354,7 @@ impl<'m> Detector<'m> {
             switch_scale: 1.0,
             dash_in_tokens: false,
             tune: Tune::default(),
+            prior: None,
         }
     }
 
@@ -691,6 +694,20 @@ impl<'m> Detector<'m> {
     }
 
     fn ctx(&self, c: &Candidate, prev: Option<Lang>) -> f64 {
+        let app = self
+            .prior
+            .map(|p| {
+                p[match c.start() {
+                    Lang::En => 0,
+                    Lang::Ko => 1,
+                    Lang::Ja => 2,
+                }]
+            })
+            .unwrap_or(0.0);
+        self.ctx_switch(c, prev) + app
+    }
+
+    fn ctx_switch(&self, c: &Candidate, prev: Option<Lang>) -> f64 {
         let Some(prev) = prev else { return c.score };
         if prev == c.start() {
             return c.score;

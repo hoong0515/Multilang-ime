@@ -975,6 +975,7 @@ impl<'m> Session<'m> {
         }
         crate::hanja::clear_learning();
         crate::boundary::clear();
+        crate::applangs::clear();
         self.mozc.clear_learning();
         crate::log("learning cleared");
         Response::default()
@@ -1094,6 +1095,7 @@ impl<'m> Session<'m> {
 
     pub fn key(&mut self, k: &Key) -> Response {
         self.expire_context();
+        self.det.prior = crate::applangs::prior(&self.app);
         // 부분 변환 중 Shift+←/→: 일본어 문절의 경계를 옮긴다 (일본어 문절이 아니면 그냥 포커스 이동)
         if self.parts.is_some() && k.shift && !k.ctrl && !k.alt && (k.vk == VK_LEFT || k.vk == VK_RIGHT) && self.resize_part(k.vk == VK_RIGHT) {
             return self.respond();
@@ -1961,6 +1963,16 @@ impl<'m> Session<'m> {
         // 다음 일본어 변환의 앞 문맥 (샌드박스 연결은 남기지 않는다)
         if self.learn {
             self.note_commit_context(&text, &segs);
+            // 앱별 언어 경향: 확정한 글자의 언어 (기호·친 그대로는 세지 않는다)
+            let lang = segs.iter().rev().find_map(|s| match s.lang.as_str() {
+                "ko" => Some(Lang::Ko),
+                "en" => Some(Lang::En),
+                "ja" if s.text.trim_matches('\u{3000}').trim().len() > 0 => Some(Lang::Ja),
+                _ => None,
+            });
+            if let Some(l) = lang {
+                crate::applangs::record(&self.app, l);
+            }
         }
         self.clear();
         Response { eaten: true, commit: Some(text), commit_segments: segs, ..Default::default() }
