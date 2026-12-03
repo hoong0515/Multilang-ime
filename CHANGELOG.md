@@ -1,5 +1,9 @@
 # Changelog
 
+## 다음 판 (미출시) / Unreleased
+
+- 일본어: 훈령식 등 다른 로마자 철자(ti·tu·si·zi·hu·sya·tyo·l 작은 가나 …)로 쳐도 헵번식과 같이 일본어로 판정하고 같은 후보를 보임. 그런 철자에 Mozc가 주던 다른 철자의 로마자 후보(tukue → tsukue)는 뺌
+
 ## v0.2.4 (2026-11-25)
 
 - 후보창: Mozc가 일본어 후보로 주던 로마자 변형(arigatou, ARIGATOU, Arigatou)은 영어 묶음, 전각 로마자(ａｒｉｇａｔｏｕ)는 전각·기호 묶음으로

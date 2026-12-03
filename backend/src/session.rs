@@ -705,7 +705,8 @@ fn symbol_choice(sym: &str, text: String, label: String) -> Choice {
 /// Mozc가 일본어 후보로 주는 로마자 변형 (arigatou, ARIGATOU, Arigatou, ａｒｉｇａｔｏｕ)을 일본어 묶음 대신
 /// 영어 / 전각·기호 묶음에 넣는다. 반각 로마자(글자·숫자만) → 영어, 전각 로마자(글자·숫자만) → 전각.
 /// 기호가 섞인 것(m(_ _)m 같은 얼굴 문자)은 일본어로 둔다.
-fn latin_variant(keys: &str, text: &str) -> Option<Choice> {
+/// None: 로마자 변형이 아님 (일본어 후보로 둔다). Some(None): 친 철자와 다른 로마자라 뺀다. Some(Some(c)): 옮길 후보.
+fn latin_variant(keys: &str, text: &str) -> Option<Option<Choice>> {
     let half = !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric()) && text.chars().any(|c| c.is_ascii_alphabetic());
     let full = !text.is_empty()
         && text.chars().all(|c| matches!(c, '\u{FF10}'..='\u{FF19}' | '\u{FF21}'..='\u{FF3A}' | '\u{FF41}'..='\u{FF5A}'))
@@ -713,13 +714,21 @@ fn latin_variant(keys: &str, text: &str) -> Option<Choice> {
     if !half && !full {
         return None;
     }
+    // 친 철자와 같은 것만 (대소문자·전각만 다른 것). tukue에 Mozc가 주는 tsukue 같은 다른 철자는 뺀다.
+    let ascii: String = text
+        .chars()
+        .map(|c| if ('\u{FF01}'..='\u{FF5E}').contains(&c) { char::from_u32(c as u32 - 0xFEE0).unwrap_or(c) } else { c })
+        .collect();
+    if ascii.to_lowercase() != keys.to_lowercase() {
+        return Some(None);
+    }
     let cand = Candidate {
         form: vec![(Lang::En, keys.chars().count())],
         segments: vec![engine::detector::Segment { lang: Some(Lang::En), keys: keys.to_string(), text: text.to_string() }],
         score: 0.0,
     };
     let (label, group) = if half { ("en", "en") } else { (FULLWIDTH, SYM_GROUP) };
-    Some(Choice { cand, texts: vec![text.to_string()], mozc_pick: None, label: label.into(), group: group.into() })
+    Some(Some(Choice { cand, texts: vec![text.to_string()], mozc_pick: None, label: label.into(), group: group.into() }))
 }
 
 /// 같은 묶음끼리 모은다 (처음 나온 순서대로, 기호·전각 묶음은 맨 뒤). 첫 후보는 그대로 맨 앞에 둔다.
@@ -1446,8 +1455,10 @@ impl<'m> Session<'m> {
                             for (id, v) in conv.candidates.iter().take(MAX_JA) {
                                 any = true;
                                 let text = format!("{v}{rest}");
-                                if let Some(ch) = latin_variant(&keys, &text) {
-                                    add(&mut out, ch);
+                                if let Some(moved) = latin_variant(&keys, &text) {
+                                    if let Some(ch) = moved {
+                                        add(&mut out, ch);
+                                    }
                                     continue;
                                 }
                                 let ch = Choice { cand: c.clone(), texts: vec![text], mozc_pick: Some(*id), label: "ja".into(), group: "ja".into() };
@@ -1903,10 +1914,13 @@ mod tests {
 
     #[test]
     fn mozc_latin_variants_leave_japanese_group() {
-        let half = latin_variant("arigatou", "ARIGATOU").expect("half");
+        let half = latin_variant("arigatou", "ARIGATOU").flatten().expect("half");
         assert_eq!((half.group.as_str(), half.label.as_str()), ("en", "en"));
         assert_eq!(half.cand.form, vec![(Lang::En, 8)]);
-        let full = latin_variant("arigatou", "ａｒｉｇａｔｏｕ").expect("full");
+        let full = latin_variant("arigatou", "ａｒｉｇａｔｏｕ").flatten().expect("full");
+        // 친 철자와 다른 로마자(tukue에 대한 tsukue)는 뺀다
+        assert!(latin_variant("tukue", "tsukue").is_some_and(|c| c.is_none()));
+        assert!(latin_variant("tukue", "ＴＳＵＫＵＥ").is_some_and(|c| c.is_none()));
         assert_eq!((full.group.as_str(), full.label.as_str()), (SYM_GROUP, FULLWIDTH));
         // 얼굴 문자·가나·한자·숫자만은 그대로 일본어
         assert!(latin_variant("arigatou", "m(_ _)m").is_none());
@@ -1916,6 +1930,19 @@ mod tests {
         let ja = Choice { group: "ja".into(), label: "ja".into(), ..full.clone() };
         let list = regroup(vec![ja.clone(), full.clone(), half.clone(), ja]);
         assert_eq!(list.iter().map(|c| c.group.as_str()).collect::<Vec<_>>(), vec!["ja", "ja", "en", SYM_GROUP]);
+    }
+
+    #[test]
+    fn kunrei_spelling_is_japanese_like_hepburn() {
+        let Some(m) = models() else { return };
+        let mut s = session(&m);
+        for (hep, kun) in [("chikara", "tikara"), ("tsukue", "tukue"), ("jisho", "zisyo"), ("fuji", "huzi"), ("chotto", "tyotto")] {
+            for keys in [hep, kun] {
+                s.reset();
+                let r = type_keys(&mut s, keys);
+                assert!(r.preedit.iter().all(|p| p.lang == "ja"), "{keys}: {:?}", r.preedit);
+            }
+        }
     }
 
     #[test]

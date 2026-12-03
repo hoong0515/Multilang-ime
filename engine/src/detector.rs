@@ -48,6 +48,11 @@ const EN_WORD_KEEP: f64 = 3.0;
 const EN_PARTICLE_WORD: f64 = 3.0;
 // 이 분할에 가산점을 주면 (1~4) 패턴은 37~38/43으로 늘지만 일본어 문절 오류율이 1.72→1.75~2.03%로 나빠져 주지 않는다.
 const LATTICE_K: usize = 3;
+/// 다른 철자(ti·tu·si·zyo·li …)로 친 일본어를 표준 철자로 다시 매길 때 빼는 점수, 건너뛸 영어 단어 빈도(zipf).
+/// 개인 데이터 측정 (2026-12-03): 훈령식으로 바꿔 쓴 일본어 토큰 오판 41.9% → 약 3%, 영어 오판 증가는 대부분
+/// 원문에서 로마자로 적은 일본어(syaberenai 등).
+const CANON_MARGIN: f64 = 2.0;
+const CANON_EN_KNOWN: f64 = 1.5;
 
 pub type Form = Vec<(Lang, usize)>;
 
@@ -273,8 +278,19 @@ impl<'m> Detector<'m> {
             return v;
         }
         let Some(ja) = &self.m.ja else { return self.memo_put(Lang::Ja, keys, f64::NEG_INFINITY) };
-        let mut s = ja.logprob(&keys.to_lowercase());
+        let lower = keys.to_lowercase();
+        let mut s = ja.logprob(&lower);
         let r = parse(keys);
+        // 같은 가나를 다른 철자로 친 입력 (ti·tu·si·zyo·li …): 모델이 학습한 표준 철자로도 매겨 더 나은 쪽.
+        // 길이가 다르면 글자당 점수로 맞춘다 (chi는 ti보다 한 글자 길다).
+        // 영어 사전에 있는 단어(time, site, in)는 건너뛴다. ん의 n/nn 차이만 있는 것은 같은 철자로 본다.
+        if r.leftover == 0 && self.m.en_zipf.get(&lower).copied().unwrap_or(0.0) < CANON_EN_KNOWN {
+            let canon = crate::romaji::to_romaji(&r.kana);
+            if !canon.is_empty() && canon.replace("nn", "n") != lower.replace("nn", "n") {
+                let scale = (lower.chars().count() + 1) as f64 / (canon.chars().count() + 1) as f64;
+                s = s.max(ja.logprob(&canon) * scale - CANON_MARGIN);
+            }
+        }
         s -= self.p.ja_leftover * r.leftover as f64;
         s -= self.p.shift_noise * keys.chars().filter(|c| c.is_uppercase()).count() as f64;
         let z = self.ja_word_zipf(&r.kana);
